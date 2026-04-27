@@ -21,9 +21,51 @@ const app = express();
 const httpServer = createServer(app);
 const PORT = process.env.PORT || 5000;
 
+/* ─────────────────────────────────────────────
+   CORS CONFIG (FIXED - supports Vercel previews)
+───────────────────────────────────────────── */
+const allowedOrigins = [
+  "http://localhost:5173",
+  "https://skillsync-app-five.vercel.app"
+];
+
+const corsOptions = {
+  origin: function (origin, callback) {
+    // allow mobile apps, curl, server-to-server
+    if (!origin) return callback(null, true);
+
+    // allow localhost + production + all Vercel previews
+    if (
+      allowedOrigins.includes(origin) ||
+      origin.endsWith(".vercel.app")
+    ) {
+      return callback(null, true);
+    }
+
+    return callback(new Error("Blocked by CORS"));
+  },
+  credentials: true,
+};
+
+app.use(cors(corsOptions));
+
+/* ───────────────────────────────────────────── */
+
 const io = new Server(httpServer, {
   cors: {
-    origin: process.env.FRONTEND_URL || "http://localhost:5173",
+    origin: function (origin, callback) {
+      if (!origin) return callback(null, true);
+
+      if (
+        origin.includes("localhost") ||
+        origin.endsWith(".vercel.app") ||
+        allowedOrigins.includes(origin)
+      ) {
+        return callback(null, true);
+      }
+
+      return callback(new Error("Socket CORS blocked"));
+    },
     methods: ["GET", "POST"],
     credentials: true,
   },
@@ -31,16 +73,25 @@ const io = new Server(httpServer, {
 
 connectDB();
 
-app.use(cors({
-  origin: process.env.FRONTEND_URL || "http://localhost:5173",
-  credentials: true,
-}));
+/* ───────────────────────────────────────────── */
+
 app.use(express.json({ limit: "10mb" }));
 app.use(express.urlencoded({ extended: true, limit: "10mb" }));
-app.use("/uploads", express.static(path.join(process.cwd(), "uploads")));
 
-// Attach io to every request so controllers can emit
-app.use((req, res, next) => { req.io = io; next(); });
+app.use(
+  "/uploads",
+  express.static(path.join(process.cwd(), "uploads"))
+);
+
+// Attach io to requests
+app.use((req, res, next) => {
+  req.io = io;
+  next();
+});
+
+/* ─────────────────────────────────────────────
+   ROUTES
+───────────────────────────────────────────── */
 
 app.use("/api/auth", authRoutes);
 app.use("/api/profile", profileRoutes);
@@ -51,19 +102,28 @@ app.use("/api", dashRoutes);
 app.use("/api/users", userRoutes);
 app.use("/api/notifications", notificationRoutes);
 
-app.get("/", (req, res) => res.json({ status: "ok", message: "SkillSync API v2" }));
+app.get("/", (req, res) =>
+  res.json({ status: "ok", message: "SkillSync API v2" })
+);
+
+/* ─────────────────────────────────────────────
+   ERROR HANDLER
+───────────────────────────────────────────── */
 
 app.use((err, req, res, next) => {
   console.error("Error:", err.message);
-  res.status(err.status || 500).json({ message: err.message || "Internal server error" });
+  res.status(err.status || 500).json({
+    message: err.message || "Internal server error",
+  });
 });
 
-// ── Socket.io ────────────────────────────────────────────────
-// Track online users: userId -> socketId
+/* ─────────────────────────────────────────────
+   SOCKET.IO LOGIC
+───────────────────────────────────────────── */
+
 const onlineUsers = new Map();
 
 io.on("connection", (socket) => {
-  // Register user as online
   socket.on("user:online", (userId) => {
     if (userId) {
       onlineUsers.set(userId, socket.id);
@@ -71,25 +131,26 @@ io.on("connection", (socket) => {
     }
   });
 
-  // Join group room
   socket.on("group:join", (groupId) => {
     socket.join(`group:${groupId}`);
   });
 
-  // Leave group room
   socket.on("group:leave", (groupId) => {
     socket.leave(`group:${groupId}`);
   });
 
-  // Typing indicator
   socket.on("typing:start", ({ groupId, userName }) => {
-    socket.to(`group:${groupId}`).emit("typing:update", { userName, typing: true });
-  });
-  socket.on("typing:stop", ({ groupId }) => {
-    socket.to(`group:${groupId}`).emit("typing:update", { typing: false });
+    socket
+      .to(`group:${groupId}`)
+      .emit("typing:update", { userName, typing: true });
   });
 
-  // DM room
+  socket.on("typing:stop", ({ groupId }) => {
+    socket
+      .to(`group:${groupId}`)
+      .emit("typing:update", { typing: false });
+  });
+
   socket.on("dm:join", (roomId) => {
     socket.join(`dm:${roomId}`);
   });
@@ -98,12 +159,17 @@ io.on("connection", (socket) => {
     for (const [userId, sid] of onlineUsers.entries()) {
       if (sid === socket.id) {
         onlineUsers.delete(userId);
-        io.emit("presence:update", { userId, status: "offline" });
+        io.emit("presence:update", {
+          userId,
+          status: "offline",
+        });
         break;
       }
     }
   });
 });
+
+/* ───────────────────────────────────────────── */
 
 export { io };
 
